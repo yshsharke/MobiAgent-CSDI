@@ -12,7 +12,7 @@ import argparse
 import textwrap
 import cv2
 import sys
-import random
+import importlib.util
 from abc import ABC, abstractmethod
 import xml.etree.ElementTree as ET
 from PIL import Image, ImageDraw, ImageFont
@@ -57,7 +57,7 @@ MAX_RETRIES = 5
 TEMP_INCREMENT = 0.1
 INITIAL_TEMP = 0.0
 API_TIMEOUT = 30
-DECIDER_MAX_TOKENS = 256
+DECIDER_MAX_TOKENS = 1024
 GROUNDER_MAX_TOKENS = 128
 DEVICE_WAIT_TIME = 0.5
 APP_STOP_WAIT = 3
@@ -72,7 +72,11 @@ class Device(ABC):
     @abstractmethod
     def start_app(self, app):
         pass
-    
+
+    @abstractmethod
+    def app_start(self, package_name):
+        pass
+
     @abstractmethod
     def app_stop(self, package_name):
         pass
@@ -309,13 +313,25 @@ class HarmonyDevice(Device):
     def dump_hierarchy(self):
         return self.d.dump_hierarchy()
 
+def _load_openharmony_device_class():
+    adapter_path = Path(__file__).resolve().parent / "csdi-adapter" / "openharmony_device.py"
+    spec = importlib.util.spec_from_file_location("csdi_openharmony_device", adapter_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Failed to load OpenHarmony adapter from {adapter_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.OpenHarmonyDevice
+
+
+OpenHarmonyDevice = _load_openharmony_device_class()
+
 decider_client = None
 grounder_client = None
 planner_client = None
 
-planner_model = ""
-decider_model = ""
-grounder_model = ""
+planner_model = "gemini-3.1-flash-lite-preview"
+decider_model = "gemini-3.1-flash-lite-preview"
+grounder_model = "gemini-3.1-flash-lite-preview"
 
 
 # 全局偏好提取器
@@ -376,15 +392,19 @@ def call_model_with_validation_retry(client, model, messages, validator_func, ma
                 logging.info(f"{context} messages preview:\n{messages_preview[:2000]}")
             except Exception as e:
                 logging.warning(f"Failed to serialize {context} messages for logging: {e}")
-            response_str = client.chat.completions.create(
+            response = client.chat.completions.create(
                 model=model,
                 messages=messages,
                 temperature=temperature,
                 timeout=API_TIMEOUT,
                 max_tokens=max_tokens,
-            ).choices[0].message.content
+            )
+            choice = response.choices[0]
+            response_str = choice.message.content or ""
+            finish_reason = getattr(choice, "finish_reason", None)
             end_time = time.time()
             logging.info(f"[evaluation] {context} time taken: {end_time - start_time:.2f} seconds")
+            logging.info(f"{context} finish_reason: {finish_reason}")
             logging.info(f"{context} response: \n{response_str}")
             
             # 尝试解析 JSON
@@ -482,6 +502,12 @@ def parse_json_response(response_str: str, is_guided_decoding: bool = True) -> d
         raise ValueError(f"无法解析 JSON 响应，响应格式不正确")
     return parsed
 
+def ensure_jpeg_compatible(image):
+    if image.mode in ("RGB", "L"):
+        return image
+    return image.convert("RGB")
+
+
 def get_screenshot(device, device_type="Android"):
     """
     获取设备截图并编码为base64
@@ -493,16 +519,18 @@ def get_screenshot(device, device_type="Android"):
     Returns:
         Base64编码的截图字符串
     """
-    # 根据设备类型使用不同的截图路径，避免冲突
-    if device_type == "Android":
-        screenshot_path = "screenshot-Android.jpg"
-    else:
-        screenshot_path = "screenshot-Harmony.jpg"
+    screenshot_name_map = {
+        "Android": "screenshot-Android.jpg",
+        "Harmony": "screenshot-Harmony.jpg",
+        "OpenHarmony": "screenshot-OpenHarmony.jpg",
+    }
+    screenshot_path = screenshot_name_map.get(device_type, "screenshot-Harmony.jpg")
     
     device.screenshot(screenshot_path)
     # resize the screenshot to reduce the size for processing
     img = Image.open(screenshot_path)
     img = img.resize((int(img.width * factor), int(img.height * factor)), Image.Resampling.LANCZOS)
+    img = ensure_jpeg_compatible(img)
     buffered = io.BytesIO()
     img.save(buffered, format="JPEG")
     screenshot = base64.b64encode(buffered.getvalue()).decode("utf-8")
@@ -681,7 +709,12 @@ def get_device_paths(device_type, image_index=None):
         dict: 包含 img_path, screenshot_name, current_dir 的字典
     """
     current_dir = os.getcwd()
-    screenshot_name = "screenshot-Android.jpg" if device_type == "Android" else "screenshot-Harmony.jpg"
+    screenshot_name_map = {
+        "Android": "screenshot-Android.jpg",
+        "Harmony": "screenshot-Harmony.jpg",
+        "OpenHarmony": "screenshot-OpenHarmony.jpg",
+    }
+    screenshot_name = screenshot_name_map.get(device_type, "screenshot-Harmony.jpg")
     img_path = os.path.join(current_dir, screenshot_name)
     return {
         "img_path": img_path,
@@ -721,19 +754,29 @@ def validate_decider_response(response_dict, use_e2e=False):
                     logging.warning("E2E mode: swipe action has null start_coords or end_coords, will fall back to direction-based swipe")
 
 
+def normalize_grounder_response(response_dict):
+    if isinstance(response_dict, list):
+        if len(response_dict) != 1 or not isinstance(response_dict[0], dict):
+            raise ValueError("Grounder list response must contain exactly one object")
+        return response_dict[0]
+    if not isinstance(response_dict, dict):
+        raise ValueError("Grounder response must be a JSON object or a single-item list")
+    return response_dict
+
+
 def validate_grounder_response(response_dict):
     """
     校验 Grounder 模型响应
-    
+
     Args:
         response_dict: 解析后的JSON响应对象
-    
+
     Raises:
         ValueError: 校验失败时抛出异常
     """
-    # Grounder需要至少返回coordinates或bbox
+    response_dict = normalize_grounder_response(response_dict)
     if "coordinates" not in response_dict and not any(
-        key.lower() in ["bbox", "bbox_2d", "bbox-2d", "bbox_2D", "bbox2d"]
+        key.lower() in ["bbox", "bbox_2d", "bbox-2d", "bbox_2D", "bbox2d", "box_2d"]
         for key in response_dict.keys()
     ):
         raise ValueError("Grounder response must contain 'coordinates' or 'bbox' field")
@@ -855,7 +898,7 @@ def task_in_app(app, old_task, task, device, data_dir, bbox_flag=True, use_qwen3
 
         
         messages = build_decider_messages(task, history, screenshot_resize, use_e2e)
-        logging.info(f"Decider messages[200]: \n{messages[200:]}")
+        logging.info(f"Decider message count: {len(messages)}")
 
         # --- 调用 Decider 模型 ---
         try:
@@ -896,6 +939,7 @@ def task_in_app(app, old_task, task, device, data_dir, bbox_flag=True, use_qwen3
         
         save_path = os.path.join(data_dir, f"{image_index}.jpg")
         img = Image.open(img_path)
+        img = ensure_jpeg_compatible(img)
         img.save(save_path)
 
         # attach index to the most recent react (reasoning)
@@ -991,11 +1035,13 @@ def task_in_app(app, old_task, task, device, data_dir, bbox_flag=True, use_qwen3
                     logging.error(f"Grounder 处理失败: {e}")
                     raise
 
+                grounder_response = normalize_grounder_response(grounder_response)
+
                 if bbox_flag:
                     # 获取bbox字段（validate_grounder_response已确保存在）
                     bbox = None
                     for key in grounder_response:
-                        if key.lower() in ["bbox", "bbox_2d", "bbox-2d", "bbox_2D", "bbox2d"]:
+                        if key.lower() in ["bbox", "bbox_2d", "bbox-2d", "bbox_2D", "bbox2d", "box_2d"]:
                             bbox = grounder_response[key]
                             break
                     
@@ -1039,6 +1085,7 @@ def task_in_app(app, old_task, task, device, data_dir, bbox_flag=True, use_qwen3
                 img_path = os.path.join(device_paths["current_dir"], current_image)
                 save_path = os.path.join(data_dir, f"{image_index}_highlighted.jpg")
                 img = Image.open(img_path)
+                img = ensure_jpeg_compatible(img)
                 draw = ImageDraw.Draw(img)
                 font = ImageFont.truetype("msyh.ttf", 40)
                 text = f"CLICK [{position_x}, {position_y}]"
@@ -1248,6 +1295,10 @@ def get_app_package_name(task_description, use_graphrag=False, device_type="Andr
         planner_prompt_template = load_prompt("planner_oneshot.md")
     elif device_type == "Harmony":
         planner_prompt_template = load_prompt("planner_oneshot_harmony.md")
+    elif device_type == "OpenHarmony":
+        planner_prompt_template = load_prompt("planner_oneshot_openharmony.md")
+    else:
+        raise ValueError(f"Unknown device type: {device_type}")
     
     # 检索用户偏好
     user_preferences = {}
@@ -1318,6 +1369,14 @@ def execute_single_task(task_description, device, data_dir, use_experience, use_
         logging.info(f"Not using experience: using original task description")
         new_task_description = task_description
 
+    if current_device_type == "OpenHarmony" and hasattr(device, "app_package_names"):
+        mapped_package_name = device.app_package_names.get(app_name)
+        if mapped_package_name and mapped_package_name != package_name:
+            logging.info(
+                f"OpenHarmony package remap: planner returned '{package_name}', using local mapping '{mapped_package_name}' for app '{app_name}'"
+            )
+            package_name = mapped_package_name
+
     logging.info(f"Starting task in app: {app_name} (package: {package_name})")
     device.app_start(package_name)
     task_in_app(app_name, task_description, new_task_description, device, data_dir, True, use_qwen3_model, current_device_type, use_e2e)
@@ -1338,7 +1397,7 @@ if __name__ == "__main__":
     parser.add_argument("--user_profile", choices=["on", "off"], default="off", help="Enable user profile memory (default: off)")
     parser.add_argument("--use_graphrag", choices=["on", "off"], default="off", help="Use GraphRAG for user profile preference memory (default: off)")
     parser.add_argument("--clear_memory", action="store_true", help="Force clear all stored user memories and exit")
-    parser.add_argument("--device", type=str, default="Android", choices=["Android", "Harmony"], help="Device type: Android or Harmony (default: Android)")
+    parser.add_argument("--device", type=str, default="Android", choices=["Android", "Harmony", "OpenHarmony"], help="Device type: Android, Harmony, or OpenHarmony (default: Android)")
     parser.add_argument("--use_qwen3", choices=["on", "off"], default="on", help="Whether to use Qwen3VL-based model (default: on)")
     parser.add_argument("--use_experience", choices=["on", "off"], default="off", help="Whether to use experience (use planner for task rewriting) (default: off)")
     parser.add_argument("--data_dir", type=str, default=None, help="Directory to save data (default: ./data relative to script location)")
@@ -1370,6 +1429,16 @@ if __name__ == "__main__":
     elif args.device == "Harmony":
         device = HarmonyDevice()
         logging.info("Using HarmonyDevice")
+    elif args.device == "OpenHarmony":
+        device = OpenHarmonyDevice(
+            default_swipe_velocity=1000,
+            device_wait_time=DEVICE_WAIT_TIME,
+            swipe_v_start=SWIPE_V_START,
+            swipe_v_end=SWIPE_V_END,
+            swipe_h_start=SWIPE_H_START,
+            swipe_h_end=SWIPE_H_END,
+        )
+        logging.info("Using OpenHarmonyDevice")
     else:
         raise ValueError(f"Unknown device type: {args.device}")
     
