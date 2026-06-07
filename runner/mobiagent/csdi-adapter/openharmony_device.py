@@ -13,7 +13,7 @@ from PIL import Image
 class OpenHarmonyDevice:
     def __init__(
         self,
-        serial=None,
+        serial="dd011a41443631413010125003d8ac00",
         hdc_path="hdc",
         remote_tmp_dir="/data/local/tmp",
         default_swipe_velocity=1000,

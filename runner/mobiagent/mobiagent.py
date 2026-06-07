@@ -325,6 +325,23 @@ def _load_openharmony_device_class():
 
 OpenHarmonyDevice = _load_openharmony_device_class()
 
+
+def _load_trajectory_cache_module():
+    cache_path = Path(__file__).resolve().parent / "csdi-adapter" / "trajectory_cache.py"
+    spec = importlib.util.spec_from_file_location("csdi_trajectory_cache", cache_path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Failed to load trajectory cache from {cache_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+_traj_cache_mod = _load_trajectory_cache_module()
+TrajectoryCache  = _traj_cache_mod.TrajectoryCache
+LexicalMatcher   = _traj_cache_mod.LexicalMatcher
+LLMMatcher       = _traj_cache_mod.LLMMatcher
+HybridMatcher    = _traj_cache_mod.HybridMatcher
+
+
 decider_client = None
 grounder_client = None
 planner_client = None
@@ -1259,6 +1276,102 @@ def task_in_app(app, old_task, task, device, data_dir, bbox_flag=True, use_qwen3
         logging.info("Submitted preference extraction task")
 
 
+def replay_trajectory(device, trajectory, data_dir, device_type):
+    """Replay a cached trajectory on the device without LLM calls.
+
+    Coordinates are scaled proportionally when the current screen resolution
+    differs from the resolution stored in the cache entry.
+
+    Returns the list of action dicts that were executed.
+    """
+    cached_screen = trajectory.get("screen_size")
+    current_screen = getattr(device, "screen_size", None)
+
+    scale_x = scale_y = 1.0
+    if cached_screen and current_screen:
+        scale_x = current_screen[0] / cached_screen[0]
+        scale_y = current_screen[1] / cached_screen[1]
+        if abs(scale_x - 1.0) > 0.01 or abs(scale_y - 1.0) > 0.01:
+            logging.info(
+                f"[Replay] Scaling coordinates by ({scale_x:.3f}, {scale_y:.3f})"
+                f" cached={cached_screen} current={current_screen}"
+            )
+
+    replayed = []
+    for action in trajectory["actions"]:
+        atype = action.get("type", "")
+
+        if atype == "click":
+            x = int(action["position_x"] * scale_x)
+            y = int(action["position_y"] * scale_y)
+            logging.info(f"[Replay] click ({x}, {y})")
+            device.click(x, y)
+            replayed.append({**action, "position_x": x, "position_y": y, "replayed": True})
+
+        elif atype == "click_input":
+            x = int(action["position_x"] * scale_x)
+            y = int(action["position_y"] * scale_y)
+            text = action.get("text", "")
+            logging.info(f"[Replay] click_input ({x}, {y}) text='{text}'")
+            device.click(x, y)
+            device.input(text)
+            replayed.append({**action, "position_x": x, "position_y": y, "replayed": True})
+
+        elif atype == "input":
+            text = action.get("text", "")
+            logging.info(f"[Replay] input '{text}'")
+            device.input(text)
+            replayed.append({**action, "replayed": True})
+
+        elif atype == "swipe":
+            if "press_position_x" in action:
+                sx = int(action["press_position_x"] * scale_x)
+                sy = int(action["press_position_y"] * scale_y)
+                ex = int(action["release_position_x"] * scale_x)
+                ey = int(action["release_position_y"] * scale_y)
+                logging.info(f"[Replay] swipe ({sx},{sy}) -> ({ex},{ey})")
+                device.swipe_with_coords(sx, sy, ex, ey)
+                replayed.append({
+                    **action,
+                    "press_position_x": sx, "press_position_y": sy,
+                    "release_position_x": ex, "release_position_y": ey,
+                    "replayed": True,
+                })
+            else:
+                direction = action.get("direction", "up")
+                logging.info(f"[Replay] swipe direction={direction}")
+                device.swipe(direction)
+                replayed.append({**action, "replayed": True})
+
+        elif atype == "wait":
+            logging.info("[Replay] wait")
+            time.sleep(DEVICE_WAIT_TIME * 2)
+            replayed.append({**action, "replayed": True})
+
+        elif atype == "done":
+            logging.info(f"[Replay] done status={action.get('status', 'success')}")
+            replayed.append({**action, "replayed": True})
+            break
+
+        else:
+            logging.warning(f"[Replay] Unknown action type '{atype}', skipping")
+
+    replay_record = {
+        "source": "trajectory_cache_replay",
+        "cached_task_description": trajectory["task_description"],
+        "cached_trajectory_id": trajectory.get("id"),
+        "app_package": trajectory.get("app_package"),
+        "app_name": trajectory.get("app_name"),
+        "action_count": len(replayed),
+        "actions": replayed,
+    }
+    with open(os.path.join(data_dir, "actions.json"), "w", encoding="utf-8") as fh:
+        json.dump(replay_record, fh, ensure_ascii=False, indent=4)
+
+    logging.info(f"[Replay] Finished — {len(replayed)} actions executed")
+    return replayed
+
+
 def parse_planner_response(response_str: str):
     """
     解析 Planner 模型响应，使用统一的 JSON 解析逻辑
@@ -1340,10 +1453,12 @@ def get_app_package_name(task_description, use_graphrag=False, device_type="Andr
     return app_name, package_name, final_desc
 
 
-def execute_single_task(task_description, device, data_dir, use_experience, use_graphrag, current_device_type, use_qwen3_model, use_e2e=False):
+def execute_single_task(task_description, device, data_dir, use_experience, use_graphrag,
+                        current_device_type, use_qwen3_model, use_e2e=False,
+                        trajectory_cache=None):
     """
     执行单个任务的通用函数
-    
+
     Args:
         task_description: 任务描述
         device: 设备对象
@@ -1353,6 +1468,7 @@ def execute_single_task(task_description, device, data_dir, use_experience, use_
         current_device_type: 设备类型
         use_qwen3_model: 是否使用Qwen3模型
         use_e2e: 是否使用e2e模式（skip grounder调用）
+        trajectory_cache: TrajectoryCache instance for replay acceleration (optional)
     """
     # 调用 planner 获取应用名称和包名
     logging.info(f"Calling planner to get app_name and package_name")
@@ -1377,12 +1493,54 @@ def execute_single_task(task_description, device, data_dir, use_experience, use_
             )
             package_name = mapped_package_name
 
+    # --- Trajectory cache check: replay if a similar task was seen before ---
+    if trajectory_cache is not None:
+        cached_traj, score = trajectory_cache.find_best_match(
+            task_description, app_package=package_name
+        )
+        if cached_traj is not None:
+            logging.info(
+                f"[TrajectoryCache] REPLAY  similarity={score:.3f}  "
+                f"cached='{cached_traj['task_description'][:60]}'"
+            )
+            device.app_start(package_name)
+            replay_trajectory(device, cached_traj, data_dir, current_device_type)
+            time.sleep(APP_STOP_WAIT)
+            logging.info(f"[TrajectoryCache] Stopping app after replay: {package_name}")
+            device.app_stop(package_name)
+            return
+
+    # --- Normal LLM-driven execution ---
     logging.info(f"Starting task in app: {app_name} (package: {package_name})")
     device.app_start(package_name)
-    task_in_app(app_name, task_description, new_task_description, device, data_dir, True, use_qwen3_model, current_device_type, use_e2e)
+    task_in_app(app_name, task_description, new_task_description, device, data_dir,
+                True, use_qwen3_model, current_device_type, use_e2e)
     time.sleep(APP_STOP_WAIT)  # 等待后再停止应用
     logging.info(f"Stopping app: {app_name} (package: {package_name})")
     device.app_stop(package_name)
+
+    # --- Save completed trajectory to cache ---
+    if trajectory_cache is not None:
+        actions_path = os.path.join(data_dir, "actions.json")
+        if os.path.exists(actions_path):
+            try:
+                with open(actions_path, "r", encoding="utf-8") as fh:
+                    actions_data = json.load(fh)
+                screen_size = getattr(device, "screen_size", None)
+                saved = trajectory_cache.save_trajectory(
+                    task_description=task_description,
+                    app_package=package_name,
+                    app_name=app_name,
+                    actions=actions_data.get("actions", []),
+                    device_type=current_device_type,
+                    screen_size=screen_size,
+                )
+                if saved:
+                    logging.info(
+                        f"[TrajectoryCache] Cache now contains {len(trajectory_cache)} trajectories"
+                    )
+            except Exception as exc:
+                logging.warning(f"[TrajectoryCache] Failed to save trajectory: {exc}")
 
 
 # for testing purposes
@@ -1403,6 +1561,15 @@ if __name__ == "__main__":
     parser.add_argument("--data_dir", type=str, default=None, help="Directory to save data (default: ./data relative to script location)")
     parser.add_argument("--task_file", type=str, default=None, help="Path to task.json file (default: ./task.json relative to script location)")
     parser.add_argument("--e2e", action="store_true", default=True, help="Enable e2e mode: use e2e_qwen3.md as decider prompt and return coordinates directly from decider (default: True)")
+    parser.add_argument("--use_trajectory_cache", choices=["on", "off"], default="on",
+                        help="Cache and replay successful trajectories for repeated tasks (default: on)")
+    parser.add_argument("--trajectory_cache_dir", type=str, default=None,
+                        help="Directory for trajectory cache file (default: <data_dir>/trajectory_cache)")
+    parser.add_argument("--trajectory_cache_threshold", type=float, default=0.85,
+                        help="Minimum text-similarity score [0-1] to trigger trajectory replay (default: 0.85)")
+    parser.add_argument("--trajectory_cache_matcher", choices=["lexical", "llm", "hybrid"],
+                        default="lexical",
+                        help="Similarity matching method: lexical (default), llm, or hybrid")
     args = parser.parse_args()
 
     # 使用命令行参数初始化
@@ -1457,10 +1624,37 @@ if __name__ == "__main__":
     else:
         data_base_dir = os.path.join(os.path.dirname(__file__), 'data')
         logging.info(f"Using default data directory: {data_base_dir}")
-    
+
     if not os.path.exists(data_base_dir):
         os.makedirs(data_base_dir)
         logging.info(f"Created data directory: {data_base_dir}")
+
+    # 初始化轨迹缓存
+    global_trajectory_cache = None
+    if args.use_trajectory_cache == "on":
+        cache_dir = args.trajectory_cache_dir or os.path.join(data_base_dir, "trajectory_cache")
+        cache_file = os.path.join(cache_dir, "cache.json")
+
+        matcher_name = args.trajectory_cache_matcher
+        if matcher_name == "llm":
+            matcher = LLMMatcher(planner_client, planner_model)
+            logging.info(f"[TrajectoryCache] Using LLMMatcher  model={planner_model}")
+        elif matcher_name == "hybrid":
+            matcher = HybridMatcher(LLMMatcher(planner_client, planner_model))
+            logging.info(f"[TrajectoryCache] Using HybridMatcher  model={planner_model}")
+        else:
+            matcher = LexicalMatcher()
+            logging.info("[TrajectoryCache] Using LexicalMatcher")
+
+        global_trajectory_cache = TrajectoryCache(
+            cache_file, args.trajectory_cache_threshold, matcher=matcher
+        )
+        logging.info(
+            f"[TrajectoryCache] Enabled  threshold={args.trajectory_cache_threshold}"
+            f"  entries={len(global_trajectory_cache)}  file={cache_file}"
+        )
+    else:
+        logging.info("[TrajectoryCache] Disabled via --use_trajectory_cache off")
 
     # 读取任务列表
     if args.task_file:
@@ -1470,21 +1664,21 @@ if __name__ == "__main__":
         task_json_path = os.path.join(os.path.dirname(__file__), "task.json")
     with open(task_json_path, "r", encoding="utf-8") as f:
         task_list = json.load(f)
-    
+
     # print(task_list)
 
     for task_item in task_list:
         # 支持两种格式：
         # 1. 简单字符串格式: ["task1", "task2", ...]
         # 2. 结构化格式: {"app": "app_name", "type": "type_name", "tasks": ["task1", "task2", ...]}
-        
+
         if isinstance(task_item, dict):
             # 新格式：结构化任务
             app_name_from_file = task_item.get("app")
             task_type = task_item.get("type", "default")
             tasks_list = task_item.get("tasks", [])
-            
-            
+
+
             # 遍历该应用和类型下的所有任务
             for task_index, task_description in enumerate(tasks_list, 1):
                 # 创建 data_dir: data_base_dir/app/type/task_index
@@ -1492,8 +1686,9 @@ if __name__ == "__main__":
                 os.makedirs(data_dir, exist_ok=True)
                 logging.info(f"Processing task {task_index} of {app_name_from_file}/{task_type}: {task_description}")
 
-                
-                execute_single_task(task_description, device, data_dir, use_experience, use_graphrag, current_device_type, use_qwen3_model, args.e2e)
+                execute_single_task(task_description, device, data_dir, use_experience,
+                                    use_graphrag, current_device_type, use_qwen3_model,
+                                    args.e2e, trajectory_cache=global_trajectory_cache)
         else:
             # 旧格式：简单任务列表
             existing_dirs = [d for d in os.listdir(data_base_dir) if os.path.isdir(os.path.join(data_base_dir, d)) and d.isdigit()]
@@ -1504,8 +1699,10 @@ if __name__ == "__main__":
             data_dir = os.path.join(data_base_dir, str(data_index))
             os.makedirs(data_dir, exist_ok=True)
             task_description = task_item
-            
-            execute_single_task(task_description, device, data_dir, use_experience, use_graphrag, current_device_type, use_qwen3_model, args.e2e)
+
+            execute_single_task(task_description, device, data_dir, use_experience,
+                                use_graphrag, current_device_type, use_qwen3_model,
+                                args.e2e, trajectory_cache=global_trajectory_cache)
     
     # 等待所有偏好提取任务完成
     if preference_extractor and hasattr(preference_extractor, 'executor'):
