@@ -125,12 +125,12 @@
 # 当前激活配置（取消注释以下任意一段即可运行）
 # =============================================================================
 
-# ── 使用 DeepSeek（推荐替代内网服务）──
+# ── 使用 阿里云 ──
 python -m runner.mobiagent.mobiagent \
-  --base_url   https://api.deepseek.com/v1 \
-  --api_key    "${DEEPSEEK_API_KEY}" \
-  --decider_model  deepseek-chat \
-  --grounder_model deepseek-chat \
-  --planner_model  deepseek-chat \
+  --base_url   https://dashscope.aliyuncs.com/compatible-mode/v1 \
+  --api_key    "${DASHSCOPE_API_KEY}" \
+  --decider_model  qwen-vl-max \
+  --grounder_model qwen-vl-max \
+  --planner_model  qwen-max \
   --device OpenHarmony \
   --task_file csdi_task.json
