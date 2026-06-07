@@ -353,25 +353,47 @@ grounder_model = "gemini-3.1-flash-lite-preview"
 
 # 全局偏好提取器
 preference_extractor = None
-def init(service_ip, decider_port, grounder_port, planner_port, api_key="mobiagent-key", enable_user_profile=False, use_graphrag=False):
+def init(service_ip, decider_port, grounder_port, planner_port, api_key="mobiagent-key",
+         enable_user_profile=False, use_graphrag=False,
+         decider_base_url=None, grounder_base_url=None, planner_base_url=None,
+         decider_model_name=None, grounder_model_name=None, planner_model_name=None,
+         decider_api_key=None, grounder_api_key=None, planner_api_key=None):
+    """Initialise API clients for all three model roles.
+
+    Per-service base URLs, model names, and API keys can be overridden
+    independently, which allows mixing providers or using external APIs
+    (DeepSeek, Qwen, OpenAI, Zhipu, …) in place of the default self-hosted
+    endpoint.  When a per-service value is not supplied, the shared
+    ``service_ip``/``port``/``api_key`` fallbacks are used.
+    """
     global decider_client, grounder_client, planner_client, general_client, general_model, apps, preference_extractor
-    
+    global decider_model, grounder_model, planner_model
+
     # 加载环境变量
     env_path = Path(__file__).parent / ".env"
     load_dotenv(env_path)
-    decider_client = OpenAI(
-        api_key = api_key,
-        base_url = f"http://{service_ip}:{decider_port}/v1",
-    )
-    grounder_client = OpenAI(
-        api_key = api_key,
-        base_url = f"http://{service_ip}:{grounder_port}/v1",
-    )
-    planner_client = OpenAI(
-        api_key = api_key,
-        base_url = f"http://{service_ip}:{planner_port}/v1",
-    )
-    
+
+    # Resolve base URLs: per-service override → service_ip:port fallback
+    _decider_url  = decider_base_url  or f"http://{service_ip}:{decider_port}/v1"
+    _grounder_url = grounder_base_url or f"http://{service_ip}:{grounder_port}/v1"
+    _planner_url  = planner_base_url  or f"http://{service_ip}:{planner_port}/v1"
+
+    decider_client  = OpenAI(api_key=decider_api_key  or api_key, base_url=_decider_url)
+    grounder_client = OpenAI(api_key=grounder_api_key or api_key, base_url=_grounder_url)
+    planner_client  = OpenAI(api_key=planner_api_key  or api_key, base_url=_planner_url)
+
+    # Override model names when explicitly supplied
+    if decider_model_name:
+        decider_model = decider_model_name
+    if grounder_model_name:
+        grounder_model = grounder_model_name
+    if planner_model_name:
+        planner_model = planner_model_name
+
+    logging.info(f"Decider  → {_decider_url}  model={decider_model}")
+    logging.info(f"Grounder → {_grounder_url}  model={grounder_model}")
+    logging.info(f"Planner  → {_planner_url}   model={planner_model}")
+
     # 初始化偏好提取器（可由命令行开关控制）
     if enable_user_profile:
         preference_extractor = PreferenceExtractor(planner_client, planner_model, use_graphrag=use_graphrag)
@@ -1570,13 +1592,53 @@ if __name__ == "__main__":
     parser.add_argument("--trajectory_cache_matcher", choices=["lexical", "llm", "hybrid"],
                         default="lexical",
                         help="Similarity matching method: lexical (default), llm, or hybrid")
+    # ── External-provider overrides ──────────────────────────────────────────
+    parser.add_argument("--base_url", type=str, default=None,
+                        help="Base URL shared by all three services "
+                             "(e.g. https://api.deepseek.com/v1). "
+                             "Per-service --*_base_url args take precedence.")
+    parser.add_argument("--decider_base_url",  type=str, default=None,
+                        help="Full base URL for decider  (overrides --service_ip + --decider_port)")
+    parser.add_argument("--grounder_base_url", type=str, default=None,
+                        help="Full base URL for grounder (overrides --service_ip + --grounder_port)")
+    parser.add_argument("--planner_base_url",  type=str, default=None,
+                        help="Full base URL for planner  (overrides --service_ip + --planner_port)")
+    parser.add_argument("--decider_model",  type=str, default=None,
+                        help="Model name for decider  (default: gemini-3.1-flash-lite-preview)")
+    parser.add_argument("--grounder_model", type=str, default=None,
+                        help="Model name for grounder (default: gemini-3.1-flash-lite-preview)")
+    parser.add_argument("--planner_model",  type=str, default=None,
+                        help="Model name for planner  (default: gemini-3.1-flash-lite-preview)")
+    parser.add_argument("--decider_api_key",  type=str, default=None,
+                        help="API key for decider  service (default: --api_key)")
+    parser.add_argument("--grounder_api_key", type=str, default=None,
+                        help="API key for grounder service (default: --api_key)")
+    parser.add_argument("--planner_api_key",  type=str, default=None,
+                        help="API key for planner  service (default: --api_key)")
     args = parser.parse_args()
 
     # 使用命令行参数初始化
     enable_user_profile = (args.user_profile == "on")
     use_graphrag = (args.use_graphrag == "on")
-    init(args.service_ip, args.decider_port, args.grounder_port, args.planner_port, args.api_key,
-        enable_user_profile=enable_user_profile, use_graphrag=use_graphrag)
+    init(
+        args.service_ip,
+        args.decider_port, args.grounder_port, args.planner_port,
+        args.api_key,
+        enable_user_profile=enable_user_profile,
+        use_graphrag=use_graphrag,
+        # Per-service URL overrides (--base_url is a shared fallback)
+        decider_base_url=args.decider_base_url   or args.base_url,
+        grounder_base_url=args.grounder_base_url or args.base_url,
+        planner_base_url=args.planner_base_url   or args.base_url,
+        # Per-service model names
+        decider_model_name=args.decider_model,
+        grounder_model_name=args.grounder_model,
+        planner_model_name=args.planner_model,
+        # Per-service API keys
+        decider_api_key=args.decider_api_key,
+        grounder_api_key=args.grounder_api_key,
+        planner_api_key=args.planner_api_key,
+    )
 
     # 如果需要清除记忆，优先执行并退出
     if args.clear_memory:
