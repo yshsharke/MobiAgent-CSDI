@@ -336,10 +336,12 @@ def _load_trajectory_cache_module():
     return module
 
 _traj_cache_mod = _load_trajectory_cache_module()
-TrajectoryCache  = _traj_cache_mod.TrajectoryCache
-LexicalMatcher   = _traj_cache_mod.LexicalMatcher
-LLMMatcher       = _traj_cache_mod.LLMMatcher
-HybridMatcher    = _traj_cache_mod.HybridMatcher
+TrajectoryCache         = _traj_cache_mod.TrajectoryCache
+LexicalMatcher          = _traj_cache_mod.LexicalMatcher
+LLMMatcher              = _traj_cache_mod.LLMMatcher
+HybridMatcher           = _traj_cache_mod.HybridMatcher
+TrajectoryReviewer      = _traj_cache_mod.TrajectoryReviewer
+LLMTrajectoryReviewer   = _traj_cache_mod.LLMTrajectoryReviewer
 
 
 decider_client = None
@@ -1523,20 +1525,24 @@ def execute_single_task(task_description, device, data_dir, use_experience, use_
 
     # --- Trajectory cache check: replay if a similar task was seen before ---
     if trajectory_cache is not None:
-        cached_traj, score = trajectory_cache.find_best_match(
+        adapted_traj, score, decision = trajectory_cache.find_and_prepare(
             task_description, app_package=package_name
         )
-        if cached_traj is not None:
+        if adapted_traj is not None:  # decision is 'ok' or 'patch'
             logging.info(
-                f"[TrajectoryCache] REPLAY  similarity={score:.3f}  "
-                f"cached='{cached_traj['task_description'][:60]}'"
+                f"[TrajectoryCache] REPLAY  decision={decision}  similarity={score:.3f}  "
+                f"cached='{adapted_traj['task_description'][:60]}'"
             )
             device.app_start(package_name)
-            replay_trajectory(device, cached_traj, data_dir, current_device_type)
+            replay_trajectory(device, adapted_traj, data_dir, current_device_type)
             time.sleep(APP_STOP_WAIT)
             logging.info(f"[TrajectoryCache] Stopping app after replay: {package_name}")
             device.app_stop(package_name)
             return
+        if decision == 'reject':
+            logging.info(
+                "[TrajectoryCache] Reviewer rejected cached trajectory, falling back to LLM execution"
+            )
 
     # --- Normal LLM-driven execution ---
     logging.info(f"Starting task in app: {app_name} (package: {package_name})")
@@ -1593,11 +1599,14 @@ if __name__ == "__main__":
                         help="Cache and replay successful trajectories for repeated tasks (default: on)")
     parser.add_argument("--trajectory_cache_dir", type=str, default=None,
                         help="Directory for trajectory cache file (default: <data_dir>/trajectory_cache)")
-    parser.add_argument("--trajectory_cache_threshold", type=float, default=0.85,
+    parser.add_argument("--trajectory_cache_threshold", type=float, default=0.9,
                         help="Minimum text-similarity score [0-1] to trigger trajectory replay (default: 0.85)")
     parser.add_argument("--trajectory_cache_matcher", choices=["lexical", "llm", "hybrid"],
                         default="lexical",
                         help="Similarity matching method: lexical (default), llm, or hybrid")
+    parser.add_argument("--trajectory_cache_review", choices=["on", "off"], default="on",
+                        help="Validate and adapt cached trajectories before replay "
+                             "(parameter substitution + LLM fallback, default: on)")
     # ── External-provider overrides ──────────────────────────────────────────
     parser.add_argument("--base_url", type=str, default=None,
                         help="Base URL shared by all three services "
@@ -1714,8 +1723,19 @@ if __name__ == "__main__":
             matcher = LexicalMatcher()
             logging.info("[TrajectoryCache] Using LexicalMatcher")
 
+        if args.trajectory_cache_review == "on":
+            llm_rev = LLMTrajectoryReviewer(planner_client, planner_model)
+            reviewer = TrajectoryReviewer(llm_reviewer=llm_rev)
+            logging.info(
+                f"[TrajectoryCache] Reviewer enabled (parameter substitution + LLM fallback)"
+                f"  model={planner_model}"
+            )
+        else:
+            reviewer = None
+            logging.info("[TrajectoryCache] Reviewer disabled, replaying trajectories as-is")
+
         global_trajectory_cache = TrajectoryCache(
-            cache_file, args.trajectory_cache_threshold, matcher=matcher
+            cache_file, args.trajectory_cache_threshold, matcher=matcher, reviewer=reviewer
         )
         logging.info(
             f"[TrajectoryCache] Enabled  threshold={args.trajectory_cache_threshold}"

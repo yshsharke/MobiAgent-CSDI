@@ -15,6 +15,7 @@ Three similarity matching strategies are provided:
                     with semantic accuracy.
 """
 
+import copy
 import json
 import logging
 import os
@@ -230,6 +231,273 @@ class HybridMatcher(SimilarityMatcher):
 
 
 # ---------------------------------------------------------------------------
+# Trajectory reviewer (Option C — Hybrid parameter fix)
+# ---------------------------------------------------------------------------
+
+def _parse_json_response(raw):
+    """Extract the first JSON object from an LLM response string.
+
+    Returns the parsed dict on success, or None on parse failure.
+    """
+    for candidate in (raw, raw.strip().strip("```").removeprefix("json").strip()):
+        try:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except (ValueError, TypeError, json.JSONDecodeError):
+            pass
+    m = re.search(r'\{[\s\S]*\}', raw)
+    if m:
+        try:
+            obj = json.loads(m.group())
+            if isinstance(obj, dict):
+                return obj
+        except (ValueError, TypeError, json.JSONDecodeError):
+            pass
+    return None
+
+
+class ParameterSubstitutor:
+    """Detects changed numeric values between two task descriptions and patches
+    them in cached action text fields.
+
+    Two escalation conditions trigger a ``confidence=0.0`` result (meaning: let
+    the LLM reviewer decide):
+
+    1. No numeric diffs detected but task descriptions are not near-identical
+       (handles name / text substitutions like "写给张三" → "写给李四").
+    2. Numeric diffs detected but the old value does not appear in any action
+       ``text`` field (the value was selected from a UI list, not typed).
+    """
+
+    # \b fails between CJK and digits (both are \w in Unicode mode).
+    # Use ASCII-aware lookbehind/lookahead instead.
+    _VALUE_RE = re.compile(r'(?<![a-zA-Z_])\d+(?:\.\d+)?%?(?![a-zA-Z0-9_])')
+
+    def try_substitute(self, cached_task, new_task, cached_actions):
+        """Return ``(confidence, patched_actions)``.
+
+        confidence 1.0 = substitution succeeded or tasks are near-identical.
+        confidence 0.0 = case too complex; caller should escalate to LLM.
+        """
+        subs = self._diff_values(cached_task, new_task)
+
+        if not subs:
+            lex = text_similarity(cached_task, new_task)
+            if lex >= 0.98:
+                return 1.0, cached_actions
+            logging.debug(
+                f"[Substitutor] No numeric diffs, lex={lex:.3f} < 0.98, escalating"
+            )
+            return 0.0, cached_actions
+
+        all_text = ' '.join(str(a.get('text', '')) for a in cached_actions)
+        not_found = [old for old in subs if old not in all_text]
+        if not_found:
+            logging.debug(
+                f"[Substitutor] Values {not_found} absent from action text fields, escalating"
+            )
+            return 0.0, cached_actions
+
+        patched = copy.deepcopy(cached_actions)
+        for action in patched:
+            if 'text' in action and isinstance(action['text'], str):
+                for old, new in subs.items():
+                    action['text'] = action['text'].replace(old, new)
+
+        logging.info(f"[Substitutor] Applied substitutions: {subs}")
+        return 1.0, patched
+
+    @classmethod
+    def _diff_values(cls, cached_task, new_task):
+        """Build {old_value: new_value} map from positionally-differing numeric tokens."""
+        old_vals = cls._VALUE_RE.findall(cached_task)
+        new_vals = cls._VALUE_RE.findall(new_task)
+
+        if old_vals == new_vals:
+            return {}
+
+        if len(old_vals) != len(new_vals):
+            return {}
+
+        diffs = {}
+        for old, new in zip(old_vals, new_vals):
+            if old != new:
+                if old in diffs and diffs[old] != new:
+                    return {}  # Same old value maps to two different new values — ambiguous
+                diffs[old] = new
+        return diffs
+
+
+_REVIEW_PROMPT = (
+    "你是一个移动端操作轨迹验证助手。\n\n"
+    "【已缓存任务】：{cached_task}\n"
+    "【新任务】：{new_task}\n"
+    "【缓存的动作序列】：\n{actions_json}\n\n"
+    "请判断能否将上述动作序列用于完成新任务，仅返回以下三种 JSON 之一：\n"
+    '1. 可直接复用：{{"decision": "ok"}}\n'
+    '2. 需小幅修改（如替换输入文本或数值），返回修改后的完整序列：'
+    '{{"decision": "patch", "actions": [...]}}\n'
+    '3. 无法复用（操作流程根本不同）：{{"decision": "reject"}}\n\n'
+    "仅返回 JSON，不要任何其他内容。"
+)
+
+
+class LLMTrajectoryReviewer:
+    """Asks an LLM whether a cached trajectory can be reused for a new task.
+
+    The LLM returns one of three decisions:
+
+    - ``"ok"``     — trajectory is directly reusable.
+    - ``"patch"``  — trajectory needs small changes; LLM provides the modified
+                     action list.
+    - ``"reject"`` — trajectory cannot be reused; caller should fall back to
+                     normal execution.
+
+    Parameters
+    ----------
+    client:
+        OpenAI-compatible client.
+    model:
+        Model name.
+    timeout:
+        API call timeout in seconds (default 30).
+    """
+
+    def __init__(self, client, model, timeout=30):
+        self._client = client
+        self._model = model
+        self._timeout = timeout
+
+    def review(self, cached_trajectory, new_task_description):
+        """Return ``(adapted_trajectory_or_None, decision)``."""
+        cached_task = cached_trajectory["task_description"]
+        cached_actions = cached_trajectory["actions"]
+
+        prompt = _REVIEW_PROMPT.format(
+            cached_task=cached_task,
+            new_task=new_task_description,
+            actions_json=json.dumps(
+                self._compact(cached_actions), ensure_ascii=False, indent=2
+            ),
+        )
+
+        try:
+            response = self._client.chat.completions.create(
+                model=self._model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.0,
+                timeout=self._timeout,
+                max_tokens=512,
+            )
+            raw = (response.choices[0].message.content or "").strip()
+            logging.info(f"[LLMReviewer] raw response: {raw[:200]}")
+            return self._parse(cached_trajectory, raw)
+        except Exception as exc:
+            logging.warning(f"[LLMReviewer] API error: {exc}, rejecting as safe fallback")
+            return None, 'reject'
+
+    @staticmethod
+    def _compact(actions):
+        """Strip coordinate/index fields to keep the prompt concise."""
+        result = []
+        for a in actions:
+            item = {"type": a["type"]}
+            for field in ("text", "direction", "status"):
+                if field in a:
+                    item[field] = a[field]
+            result.append(item)
+        return result
+
+    @staticmethod
+    def _parse(cached_trajectory, raw):
+        parsed = _parse_json_response(raw)
+        if not isinstance(parsed, dict):
+            logging.warning("[LLMReviewer] Cannot parse response, rejecting")
+            return None, 'reject'
+
+        decision = str(parsed.get("decision", "reject")).lower()
+
+        if decision == "ok":
+            logging.info("[LLMReviewer] decision=ok")
+            return cached_trajectory, 'ok'
+
+        if decision == "patch":
+            new_actions = parsed.get("actions")
+            if isinstance(new_actions, list) and new_actions:
+                adapted = {**cached_trajectory, "actions": new_actions}
+                logging.info(f"[LLMReviewer] decision=patch ({len(new_actions)} actions)")
+                return adapted, 'patch'
+            logging.warning("[LLMReviewer] patch without valid actions, rejecting")
+
+        logging.info("[LLMReviewer] decision=reject")
+        return None, 'reject'
+
+
+class TrajectoryReviewer:
+    """Two-stage hybrid trajectory validator (Option C).
+
+    Stage 1 — ParameterSubstitutor (no API call):
+        Detects changed numeric values in the task description and patches
+        ``text`` fields in the cached action sequence.  Returns in O(n) with
+        no network round-trip when confidence is high.
+
+    Stage 2 — LLMTrajectoryReviewer (one API call, only when needed):
+        Triggered when Stage 1 confidence is below *substitution_confidence_threshold*
+        — i.e. the change involves names, non-numeric text, or values that were
+        selected from a UI element rather than typed.
+
+    Parameters
+    ----------
+    llm_reviewer:
+        A configured LLMTrajectoryReviewer.  Optional; if absent, low-confidence
+        cases are conservatively rejected.
+    substitution_confidence_threshold:
+        Stage 1 confidence below which Stage 2 is triggered (default 0.8).
+    """
+
+    def __init__(self, llm_reviewer=None, substitution_confidence_threshold=0.8):
+        self._subst = ParameterSubstitutor()
+        self._llm = llm_reviewer
+        self._threshold = substitution_confidence_threshold
+
+    def review(self, cached_trajectory, new_task_description):
+        """Return ``(adapted_trajectory_or_None, decision)``.
+
+        decision is one of ``'ok'``, ``'patch'``, or ``'reject'``.
+        """
+        cached_task = cached_trajectory["task_description"]
+        cached_actions = cached_trajectory["actions"]
+
+        # Stage 1: fast parameter substitution
+        confidence, patched_actions = self._subst.try_substitute(
+            cached_task, new_task_description, cached_actions
+        )
+
+        if confidence >= self._threshold:
+            changed = patched_actions is not cached_actions and patched_actions != cached_actions
+            decision = 'patch' if changed else 'ok'
+            adapted = {**cached_trajectory, "actions": patched_actions}
+            logging.info(
+                f"[Reviewer] Stage 1 OK  confidence={confidence:.2f}  decision={decision}"
+            )
+            return adapted, decision
+
+        # Stage 2: LLM review
+        if self._llm is not None:
+            logging.info(
+                f"[Reviewer] Stage 1 confidence={confidence:.2f} < {self._threshold}"
+                f", escalating to LLM"
+            )
+            return self._llm.review(cached_trajectory, new_task_description)
+
+        logging.info(
+            f"[Reviewer] Stage 1 confidence={confidence:.2f}, no LLM reviewer, rejecting"
+        )
+        return None, 'reject'
+
+
+# ---------------------------------------------------------------------------
 # Cache store
 # ---------------------------------------------------------------------------
 
@@ -246,10 +514,11 @@ class TrajectoryCache:
         A SimilarityMatcher instance.  Defaults to LexicalMatcher().
     """
 
-    def __init__(self, cache_file, similarity_threshold=0.85, matcher=None):
+    def __init__(self, cache_file, similarity_threshold=0.85, matcher=None, reviewer=None):
         self.cache_file = cache_file
         self.threshold = similarity_threshold
         self.matcher = matcher if matcher is not None else LexicalMatcher()
+        self.reviewer = reviewer
         self._data = self._load()
 
     # ------------------------------------------------------------------ I/O
@@ -348,6 +617,29 @@ class TrajectoryCache:
             f"  matcher={type(self.matcher).__name__}"
         )
         return None, best_score
+
+    def find_and_prepare(self, task_description, app_package=None):
+        """Find the best match and validate/adapt it for the new task.
+
+        Returns ``(adapted_trajectory_or_None, score, decision)`` where
+        decision is one of: ``'miss'``, ``'ok'``, ``'patch'``, ``'reject'``.
+
+        When no reviewer is configured, every match is returned as ``'ok'``
+        (original behaviour — replay as-is).
+        """
+        traj, score = self.find_best_match(task_description, app_package)
+
+        if traj is None:
+            return None, score, 'miss'
+
+        if self.reviewer is None:
+            return traj, score, 'ok'
+
+        adapted, decision = self.reviewer.review(traj, task_description)
+        logging.info(
+            f"[TrajectoryCache] Reviewer  decision={decision}  score={score:.3f}"
+        )
+        return adapted, score, decision
 
     def __len__(self):
         return len(self._data["trajectories"])
