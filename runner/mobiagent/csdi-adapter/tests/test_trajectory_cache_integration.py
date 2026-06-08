@@ -93,6 +93,7 @@ LLM_STEP_LATENCY    = 6.08   # simulated per-step LLM call latency
 LLM_REVIEW_LATENCY  = 6.08   # simulated LLM reviewer call latency
 DEVICE_ACTION_DELAY = 0.003  # simulated per-action device I/O latency
 TASK_STEPS          = 5      # simulated number of LLM steps per task
+MATCHER_ROUNDS      = 2      # rounds in bench_matcher_latency (LLMMatcher cost = ROUNDS x 4 x LLM_STEP_LATENCY)
 
 
 # ---------------------------------------------------------------------------
@@ -549,8 +550,8 @@ def bench_matcher_latency():
         "打开计算器计算加法",      # unrelated
         "开启WLAN无线网络",        # unrelated
     ]
-    N = 20
-    STUB_LATENCY = 0.01   # 10 ms per simulated API call
+    N = MATCHER_ROUNDS
+    STUB_LATENCY = LLM_STEP_LATENCY
     results = {}
 
     # LexicalMatcher — no API calls
@@ -691,7 +692,8 @@ def run_benchmarks():
         _row(f"  {label}", f"{t:.3f}", f"s{extra}")
 
     # ── Matcher latency ──────────────────────────────────────────────────
-    print("\n  [3] Matcher latency  (20 rounds x 5 candidates, LLM stub: 10ms/call)")
+    print(f"\n  [3] Matcher latency  ({MATCHER_ROUNDS} rounds x 5 candidates,"
+          f" LLM stub: {LLM_STEP_LATENCY*1000:.0f}ms/call)")
     print(f"      LexicalMatcher: no API.  LLMMatcher: cache cleared each round."
           f"  HybridMatcher: shortcircuit + cache.")
     r3 = bench_matcher_latency()
