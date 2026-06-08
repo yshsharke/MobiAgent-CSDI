@@ -588,7 +588,7 @@ def convert_qwen3_coordinates_to_absolute(bbox_or_coords, img_width, img_height,
     Returns:
         转换后的绝对坐标或边界框
     """
-    if is_bbox:
+    if is_bbox and len(bbox_or_coords) == 4:
         # bbox: [x1, y1, x2, y2]
         x1, y1, x2, y2 = bbox_or_coords
         x1 = int(x1 / 1000 * img_width)
@@ -596,6 +596,12 @@ def convert_qwen3_coordinates_to_absolute(bbox_or_coords, img_width, img_height,
         y1 = int(y1 / 1000 * img_height)
         y2 = int(y2 / 1000 * img_height)
         return [x1, y1, x2, y2]
+    elif is_bbox and len(bbox_or_coords) == 2:
+        # bbox: [x1, y1, x1, y1]
+        x1, y1 = bbox_or_coords
+        x1 = int(x1 / 1000 * img_width)
+        y1 = int(y1 / 1000 * img_height)
+        return [x1, y1, x1, y1]
     else:
         # coordinates: [x, y]
         x, y = bbox_or_coords
