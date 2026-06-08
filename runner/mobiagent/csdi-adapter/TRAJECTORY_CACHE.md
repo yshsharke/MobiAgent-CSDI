@@ -24,9 +24,16 @@ execute_single_task()
 
 ```
 execute_single_task()
-  └─ TrajectoryCache.find_best_match()   ← 相似度检索
-       ├─ 命中 → replay_trajectory()    ← 仅调用设备接口，无 LLM
-       └─ 未命中 → task_in_app()        ← 正常流程，完成后保存
+  └─ TrajectoryCache.find_and_prepare()   ← 相似度检索 + 参数验证
+       ├─ 未命中 → task_in_app()          ← 正常流程，完成后保存
+       └─ 命中 → TrajectoryReviewer.review()
+              ├─ Stage 1: ParameterSubstitutor（数值替换，无 API 调用）
+              │     ├─ 高置信度 → replay_trajectory()  ← 仅调用设备接口
+              │     └─ 低置信度 → 进入 Stage 2
+              └─ Stage 2: LLMTrajectoryReviewer（一次 LLM 调用）
+                    ├─ ok     → replay_trajectory()
+                    ├─ patch  → replay_trajectory()（使用 LLM 修改后的序列）
+                    └─ reject → task_in_app()（回退到正常执行）
 ```
 
 ## 相似度匹配方式
@@ -102,6 +109,55 @@ execute_single_task()
 
 第三行体现了词法匹配的局限：字面差异大但语义完全相同的任务，只有 LLM 能正确判断。
 
+## 参数匹配问题与轨迹验证
+
+### 问题背景
+
+当两个任务语义高度相似但参数不同时（例如"在备忘录写100"与"在备忘录写200"），直接回放缓存轨迹会导致错误行为。轨迹验证器（`TrajectoryReviewer`）在回放前自动检测并处理此类问题。
+
+### 两阶段验证流程（Option C — 混合策略）
+
+**Stage 1：数值参数替换（`ParameterSubstitutor`）**
+
+系统自动比对新旧任务描述中的数值 token，若发现差异则尝试在动作序列的 `text` 字段中进行替换：
+
+| 情况 | 处理方式 |
+|------|---------|
+| 发现数值变化（如 100→200）且该值出现在 `input`/`click_input` 动作中 | 直接替换，置信度=1.0，无 API 调用 |
+| 发现数值变化但该值不在动作文本字段中（如从列表选择的值） | 置信度=0.0，升级至 Stage 2 |
+| 无数值差异且任务描述极度相似（≥0.98） | 直接回放，置信度=1.0 |
+| 无数值差异但任务描述存在其他差异（如名称变化） | 置信度=0.0，升级至 Stage 2 |
+
+**Stage 2：LLM 轨迹审核（`LLMTrajectoryReviewer`）**
+
+仅在 Stage 1 置信度不足时调用，每次缓存命中最多一次 LLM 调用：
+
+```
+判断新旧任务差异，返回以下三种决策之一：
+• "ok"     → 轨迹可直接复用
+• "patch"  → 轨迹需小幅修改（LLM 返回修改后的完整序列）
+• "reject" → 轨迹无法复用，回退至正常 LLM 执行
+```
+
+### 典型场景示例
+
+| 场景 | 缓存任务 | 新任务 | 处理结果 |
+|------|---------|--------|---------|
+| 数值参数变化 | 在备忘录写100 | 在备忘录写200 | Stage 1 替换 text 字段，直接回放 |
+| 人名替换 | 发邮件给张三 | 发邮件给李四 | Stage 1 无法处理，升级至 LLM |
+| 从 UI 列表选值 | 选择优先级：高 | 选择优先级：低 | Stage 1 无法找到值，升级至 LLM |
+| 完全不同流程 | 打开相机拍照 | 发送短信 | LLM 返回 reject，正常执行 |
+
+### 关闭验证器
+
+如需禁用验证直接回放（原有行为），可设置：
+
+```bash
+python -m runner.mobiagent.mobiagent \
+  --trajectory_cache_review off \
+  ...
+```
+
 ## 坐标缩放
 
 缓存条目会记录录制时的屏幕分辨率。回放时，若设备分辨率与缓存不符，所有绝对像素坐标将等比例缩放：
@@ -146,7 +202,8 @@ y_replay = y_cached × (当前高度 / 缓存高度)
 | `--use_trajectory_cache on\|off` | `on` | 开启/关闭缓存与回放 |
 | `--trajectory_cache_matcher lexical\|llm\|hybrid` | `lexical` | 相似度匹配策略 |
 | `--trajectory_cache_dir <路径>` | `<data_dir>/trajectory_cache` | 缓存文件所在目录 |
-| `--trajectory_cache_threshold <浮点数>` | `0.85` | 触发回放所需的最低相似度分数 |
+| `--trajectory_cache_threshold <浮点数>` | `0.9` | 触发回放所需的最低相似度分数 |
+| `--trajectory_cache_review on\|off` | `on` | 开启参数替换+LLM验证，防止参数不同的任务错误回放 |
 
 使用示例：
 
@@ -180,13 +237,13 @@ python -m runner.mobiagent.mobiagent --device OpenHarmony \
 python runner/mobiagent/csdi-adapter/tests/test_trajectory_cache.py
 ```
 
-预期输出：`26 passed, 0 failed`。
+预期输出：`44 passed, 0 failed`。
 
 ## 相关文件
 
 | 文件 | 作用 |
 |------|------|
-| `csdi-adapter/trajectory_cache.py` | `TrajectoryCache`、`LexicalMatcher`、`LLMMatcher`、`HybridMatcher` |
+| `csdi-adapter/trajectory_cache.py` | `TrajectoryCache`、`LexicalMatcher`、`LLMMatcher`、`HybridMatcher`、`TrajectoryReviewer`、`LLMTrajectoryReviewer`、`ParameterSubstitutor` |
 | `mobiagent.py` — `replay_trajectory()` | 在设备上执行缓存的动作序列 |
-| `mobiagent.py` — `execute_single_task()` | 每次任务前检索缓存、完成后保存轨迹 |
-| `csdi-adapter/tests/test_trajectory_cache.py` | 26 个单元测试 |
+| `mobiagent.py` — `execute_single_task()` | 每次任务前检索缓存（含参数验证）、完成后保存轨迹 |
+| `csdi-adapter/tests/test_trajectory_cache.py` | 44 个单元测试 |
