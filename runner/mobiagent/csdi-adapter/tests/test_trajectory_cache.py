@@ -28,12 +28,15 @@ def _load_module():
 
 
 _mod = _load_module()
-TrajectoryCache  = _mod.TrajectoryCache
-LexicalMatcher   = _mod.LexicalMatcher
-LLMMatcher       = _mod.LLMMatcher
-HybridMatcher    = _mod.HybridMatcher
-text_similarity  = _mod.text_similarity
-_parse_score_json = _mod._parse_score_json
+TrajectoryCache        = _mod.TrajectoryCache
+LexicalMatcher         = _mod.LexicalMatcher
+LLMMatcher             = _mod.LLMMatcher
+HybridMatcher          = _mod.HybridMatcher
+TrajectoryReviewer     = _mod.TrajectoryReviewer
+LLMTrajectoryReviewer  = _mod.LLMTrajectoryReviewer
+ParameterSubstitutor   = _mod.ParameterSubstitutor
+text_similarity        = _mod.text_similarity
+_parse_score_json      = _mod._parse_score_json
 
 
 # ---------------------------------------------------------------------------
@@ -89,6 +92,22 @@ class GarbageLLMClient(MockLLMClient):
     def create(self, model, messages, **kwargs):
         self.call_count += 1
         return _MockResponse("this is not json at all")
+
+class ReviewLLMClient(MockLLMClient):
+    """Returns a fixed trajectory-review decision."""
+
+    def __init__(self, decision, patch_actions=None):
+        super().__init__(score=0.0)
+        self._decision = decision
+        self._patch = patch_actions
+
+    def create(self, model, messages, **kwargs):
+        self.call_count += 1
+        if self._decision == "patch" and self._patch is not None:
+            payload = {"decision": "patch", "actions": self._patch}
+        else:
+            payload = {"decision": self._decision}
+        return _MockResponse(json.dumps(payload))
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +313,193 @@ def test_cache_status_variants():
 
 
 # ---------------------------------------------------------------------------
+# ParameterSubstitutor
+# ---------------------------------------------------------------------------
+
+def test_substitutor_no_diff_identical():
+    s = ParameterSubstitutor()
+    conf, patched = s.try_substitute("写100字", "写100字",
+                                     [{"type": "input", "text": "100"}])
+    assert conf == 1.0
+    assert patched[0]["text"] == "100"
+
+def test_substitutor_numeric_diff_applied():
+    s = ParameterSubstitutor()
+    actions = [{"type": "input", "text": "100"}, {"type": "done", "status": "success"}]
+    conf, patched = s.try_substitute("在备忘录写100", "在备忘录写200", actions)
+    assert conf == 1.0
+    assert patched[0]["text"] == "200"
+
+def test_substitutor_value_absent_in_actions_escalates():
+    """If the old value does not appear in action text, confidence must be 0."""
+    s = ParameterSubstitutor()
+    actions = [{"type": "click", "position_x": 100, "position_y": 200},
+               {"type": "done", "status": "success"}]
+    conf, patched = s.try_substitute("调亮度到100", "调亮度到80", actions)
+    assert conf == 0.0
+
+def test_substitutor_non_numeric_diff_low_lex_escalates():
+    """Name change (no numeric tokens) with low lex similarity → escalate."""
+    s = ParameterSubstitutor()
+    actions = [{"type": "input", "text": "张三"}, {"type": "done", "status": "success"}]
+    conf, _ = s.try_substitute("发邮件给张三", "发邮件给李四", actions)
+    assert conf == 0.0
+
+def test_substitutor_near_identical_no_diff():
+    """Near-identical tasks with no numeric differences → confidence 1.0."""
+    s = ParameterSubstitutor()
+    actions = [{"type": "done", "status": "success"}]
+    conf, _ = s.try_substitute("打开设置应用", "打开设置应用", actions)
+    assert conf == 1.0
+
+def test_substitutor_multiple_diffs():
+    s = ParameterSubstitutor()
+    actions = [{"type": "input", "text": "100"}, {"type": "input", "text": "200"},
+               {"type": "done", "status": "success"}]
+    conf, patched = s.try_substitute("写100和200", "写150和300", actions)
+    assert conf == 1.0
+    assert patched[0]["text"] == "150"
+    assert patched[1]["text"] == "300"
+
+
+# ---------------------------------------------------------------------------
+# LLMTrajectoryReviewer
+# ---------------------------------------------------------------------------
+
+_SAMPLE_TRAJ = {
+    "id": "test-id",
+    "task_description": "在备忘录写100",
+    "app_package": "com.ohos.notes",
+    "app_name": "备忘录",
+    "device_type": "OpenHarmony",
+    "timestamp": "2026-01-01T00:00:00",
+    "screen_size": [1080, 2340],
+    "actions": [{"type": "input", "text": "100"}, {"type": "done", "status": "success"}],
+}
+
+def test_llm_reviewer_ok():
+    client = ReviewLLMClient("ok")
+    reviewer = LLMTrajectoryReviewer(client, "test-model")
+    adapted, decision = reviewer.review(_SAMPLE_TRAJ, "在备忘录写100")
+    assert decision == 'ok'
+    assert adapted is _SAMPLE_TRAJ
+    assert client.call_count == 1
+
+def test_llm_reviewer_patch():
+    patched_actions = [{"type": "input", "text": "200"}, {"type": "done", "status": "success"}]
+    client = ReviewLLMClient("patch", patch_actions=patched_actions)
+    reviewer = LLMTrajectoryReviewer(client, "test-model")
+    adapted, decision = reviewer.review(_SAMPLE_TRAJ, "在备忘录写200")
+    assert decision == 'patch'
+    assert adapted["actions"][0]["text"] == "200"
+
+def test_llm_reviewer_reject():
+    client = ReviewLLMClient("reject")
+    reviewer = LLMTrajectoryReviewer(client, "test-model")
+    adapted, decision = reviewer.review(_SAMPLE_TRAJ, "打开相机拍照")
+    assert decision == 'reject'
+    assert adapted is None
+
+def test_llm_reviewer_api_error_rejects():
+    client = ErrorLLMClient()
+    reviewer = LLMTrajectoryReviewer(client, "test-model")
+    adapted, decision = reviewer.review(_SAMPLE_TRAJ, "任意任务")
+    assert decision == 'reject'
+    assert adapted is None
+
+
+# ---------------------------------------------------------------------------
+# TrajectoryReviewer (hybrid)
+# ---------------------------------------------------------------------------
+
+def test_hybrid_reviewer_stage1_numeric_patch():
+    """Stage 1 substitutes numeric value — no LLM call needed."""
+    client = ReviewLLMClient("reject")  # would give wrong answer if called
+    llm_rev = LLMTrajectoryReviewer(client, "test-model")
+    reviewer = TrajectoryReviewer(llm_reviewer=llm_rev)
+    adapted, decision = reviewer.review(_SAMPLE_TRAJ, "在备忘录写200")
+    assert decision == 'patch'
+    assert adapted["actions"][0]["text"] == "200"
+    assert client.call_count == 0
+
+def test_hybrid_reviewer_stage1_identical_ok():
+    """Identical task → ok without LLM."""
+    client = ReviewLLMClient("reject")
+    llm_rev = LLMTrajectoryReviewer(client, "test-model")
+    reviewer = TrajectoryReviewer(llm_reviewer=llm_rev)
+    adapted, decision = reviewer.review(_SAMPLE_TRAJ, "在备忘录写100")
+    assert decision == 'ok'
+    assert client.call_count == 0
+
+def test_hybrid_reviewer_stage2_name_change():
+    """Name change not detectable numerically → escalates to LLM."""
+    traj = {**_SAMPLE_TRAJ, "task_description": "发邮件给张三",
+            "actions": [{"type": "input", "text": "张三"}, {"type": "done", "status": "success"}]}
+    client = ReviewLLMClient("reject")
+    llm_rev = LLMTrajectoryReviewer(client, "test-model")
+    reviewer = TrajectoryReviewer(llm_reviewer=llm_rev)
+    _, decision = reviewer.review(traj, "发邮件给李四")
+    assert client.call_count == 1  # LLM was called
+
+def test_hybrid_reviewer_no_llm_rejects_ambiguous():
+    """Low substitution confidence without LLM configured → reject."""
+    traj = {**_SAMPLE_TRAJ, "task_description": "发邮件给张三",
+            "actions": [{"type": "input", "text": "张三"}, {"type": "done", "status": "success"}]}
+    reviewer = TrajectoryReviewer(llm_reviewer=None)
+    adapted, decision = reviewer.review(traj, "发邮件给李四")
+    assert decision == 'reject'
+    assert adapted is None
+
+
+# ---------------------------------------------------------------------------
+# TrajectoryCache.find_and_prepare
+# ---------------------------------------------------------------------------
+
+def test_find_and_prepare_miss():
+    with tempfile.TemporaryDirectory() as d:
+        c = TrajectoryCache(os.path.join(d, "c.json"))
+        traj, score, decision = c.find_and_prepare("打开相机")
+        assert traj is None
+        assert decision == 'miss'
+
+def test_find_and_prepare_no_reviewer_returns_ok():
+    with tempfile.TemporaryDirectory() as d:
+        c = TrajectoryCache(os.path.join(d, "c.json"), reviewer=None)
+        c.save_trajectory("打开设置", "com.ohos.settings", "设置",
+                          SUCCESS_ACTIONS, "OpenHarmony")
+        traj, score, decision = c.find_and_prepare("打开设置", "com.ohos.settings")
+        assert traj is not None
+        assert decision == 'ok'
+
+def test_find_and_prepare_reviewer_ok():
+    client = ReviewLLMClient("ok")
+    llm_rev = LLMTrajectoryReviewer(client, "test-model")
+    reviewer = TrajectoryReviewer(llm_reviewer=llm_rev)
+    with tempfile.TemporaryDirectory() as d:
+        c = TrajectoryCache(os.path.join(d, "c.json"), reviewer=reviewer)
+        c.save_trajectory("在备忘录写100", "com.ohos.notes", "备忘录",
+                          SUCCESS_ACTIONS, "OpenHarmony")
+        traj, score, decision = c.find_and_prepare("在备忘录写100", "com.ohos.notes")
+        assert traj is not None
+        # Identical task → Stage 1 resolves without LLM
+        assert decision in ('ok', 'patch')
+        assert client.call_count == 0
+
+def test_find_and_prepare_reviewer_reject():
+    client = ReviewLLMClient("reject")
+    llm_rev = LLMTrajectoryReviewer(client, "test-model")
+    # Force escalation to LLM by making substitution low-confidence
+    reviewer = TrajectoryReviewer(llm_reviewer=llm_rev, substitution_confidence_threshold=2.0)
+    with tempfile.TemporaryDirectory() as d:
+        c = TrajectoryCache(os.path.join(d, "c.json"), reviewer=reviewer)
+        c.save_trajectory("打开设置", "com.ohos.settings", "设置",
+                          SUCCESS_ACTIONS, "OpenHarmony")
+        traj, score, decision = c.find_and_prepare("打开设置", "com.ohos.settings")
+        assert traj is None
+        assert decision == 'reject'
+
+
+# ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
 
@@ -324,6 +530,28 @@ ALL_TESTS = [
     test_cache_failed_not_saved,
     test_cache_app_package_filter,
     test_cache_status_variants,
+    # ParameterSubstitutor
+    test_substitutor_no_diff_identical,
+    test_substitutor_numeric_diff_applied,
+    test_substitutor_value_absent_in_actions_escalates,
+    test_substitutor_non_numeric_diff_low_lex_escalates,
+    test_substitutor_near_identical_no_diff,
+    test_substitutor_multiple_diffs,
+    # LLMTrajectoryReviewer
+    test_llm_reviewer_ok,
+    test_llm_reviewer_patch,
+    test_llm_reviewer_reject,
+    test_llm_reviewer_api_error_rejects,
+    # TrajectoryReviewer (hybrid)
+    test_hybrid_reviewer_stage1_numeric_patch,
+    test_hybrid_reviewer_stage1_identical_ok,
+    test_hybrid_reviewer_stage2_name_change,
+    test_hybrid_reviewer_no_llm_rejects_ambiguous,
+    # TrajectoryCache.find_and_prepare
+    test_find_and_prepare_miss,
+    test_find_and_prepare_no_reviewer_returns_ok,
+    test_find_and_prepare_reviewer_ok,
+    test_find_and_prepare_reviewer_reject,
 ]
 
 
